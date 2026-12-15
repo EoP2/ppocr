@@ -68,12 +68,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ccache ninja-build patchelf libssl-dev autoconf automake libtool
 
-      # Paddle 的 CMake 在配置阶段会 git submodule update 全部子模块，
-      # 这里先浅克隆好，避免它再做完整克隆
-      - name: 拉取 Paddle 源码（含子模块）
+      # 1) Paddle 的 CMake 在配置阶段会对除 openvino 外的所有子模块执行 git submodule update，
+      #    所以这里先浅克隆好，避免它再做完整克隆；openvino 体积很大、CPU 推理库用不到，直接跳过。
+      # 2) Paddle 的 CMake 要求 Python 里有 pip / numpy / wheel / protobuf，
+      #    其中 wheel 不在 requirements.txt 里，runner 自带的 Python 也没有，必须单独装。
+      - name: 拉取 Paddle 源码并安装 Python 依赖
         run: |
-          git clone --depth 1 --branch "$PADDLE_REF" --recursive --shallow-submodules \
-            https://github.com/PaddlePaddle/Paddle.git Paddle
+          git clone --depth 1 --branch "$PADDLE_REF" https://github.com/PaddlePaddle/Paddle.git Paddle
+          git -C Paddle submodule status | awk '{print $2}' | grep -v '^third_party/openvino$' \
+            | xargs git -C Paddle submodule update --init --recursive --depth 1
+          pip install wheel setuptools
           pip install -r Paddle/python/requirements.txt
 
       - name: 恢复 ccache
@@ -268,11 +272,13 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@v0.0.9
 
-      - name: 拉取 Paddle 源码（放 C 盘，路径短）
+      # 同 Linux：跳过 openvino 子模块，并单独安装 wheel
+      - name: 拉取 Paddle 源码（放 C 盘，路径短）并安装 Python 依赖
         run: |
-          pip install ninja
-          git clone --depth 1 --branch "$PADDLE_REF" --recursive --shallow-submodules \
-            https://github.com/PaddlePaddle/Paddle.git C:/pd
+          pip install ninja wheel setuptools
+          git clone --depth 1 --branch "$PADDLE_REF" https://github.com/PaddlePaddle/Paddle.git C:/pd
+          git -C C:/pd submodule status | awk '{print $2}' | grep -v '^third_party/openvino$' \
+            | xargs git -C C:/pd submodule update --init --recursive --depth 1
           pip install -r C:/pd/python/requirements.txt
 
       - name: 恢复 sccache
