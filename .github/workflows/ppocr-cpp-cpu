@@ -1,0 +1,439 @@
+# 放到仓库的 .github/workflows/ppocr-cpp-cpu.yml
+#
+# 全部从源码编译（CPU 版）：OpenCV + Paddle Inference + PaddleOCR 的 C++ demo，
+# 最后用 PP-OCRv6 medium 模型做一次冒烟测试。
+#
+#   paddle-linux   → ppocr-linux
+#   paddle-windows → ppocr-windows      （两个平台互不影响）
+#
+# Paddle 本体很大，4 核标准 runner 上可能一次编不完（单 job 上限 6 小时）。
+# 所以 Paddle 这一步做成了"可续编"：超时后会先保存编译缓存，
+# 然后在运行页面点 "Re-run failed jobs"，就会从缓存接着编。
+
+name: ppocr-cpp-cpu
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 编译平台（第一次建议先选 linux）
+        type: choice
+        options: [both, linux, windows]
+        default: both
+      paddle_ref:
+        description: PaddlePaddle 的 tag 或分支
+        default: v3.3.1
+      paddleocr_ref:
+        description: PaddleOCR 的 tag 或分支
+        default: v3.8.0
+
+env:
+  PADDLE_REF: ${{ inputs.paddle_ref }}
+  PADDLEOCR_REF: ${{ inputs.paddleocr_ref }}
+  CMAKE_VER: "3.29.6"
+  BOS: https://paddle-model-ecology.bj.bcebos.com/paddlex
+
+jobs:
+  # ───────────────────────────── Linux ─────────────────────────────
+  paddle-linux:
+    if: inputs.platform != 'windows'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+    steps:
+      - name: 清理预装软件，腾出磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: ${{ env.CMAKE_VER }}
+
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ccache ninja-build patchelf libssl-dev autoconf automake libtool
+
+      # Paddle 的 CMake 在配置阶段会 git submodule update 全部子模块，
+      # 这里先浅克隆好，避免它再做完整克隆
+      - name: 拉取 Paddle 源码（含子模块）
+        run: |
+          git clone --depth 1 --branch "$PADDLE_REF" --recursive --shallow-submodules \
+            https://github.com/PaddlePaddle/Paddle.git Paddle
+          pip install -r Paddle/python/requirements.txt
+
+      - name: 恢复 ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-paddle-linux-${{ env.PADDLE_REF }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-paddle-linux-${{ env.PADDLE_REF }}-
+
+      # 参数对照 Paddle 自己 CI 里 gen_fluid_lib 的做法；
+      # Paddle 的 cmake/ccache.cmake 发现 ccache 后会自动启用，不需要额外参数
+      - name: 配置
+        run: |
+          ccache -z
+          cmake -S Paddle -B Paddle/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPY_VERSION=3.11 -DPYTHON_EXECUTABLE="$(which python)" \
+            -DWITH_GPU=OFF -DWITH_MKL=ON -DWITH_ONEDNN=ON \
+            -DWITH_DISTRIBUTE=OFF -DWITH_TESTING=OFF -DON_INFER=ON \
+            -DCMAKE_CXX_FLAGS="-Wno-error -w"
+
+      - name: 编译 inference_lib_dist（超过 315 分钟主动停止，留时间存缓存）
+        timeout-minutes: 315
+        run: cmake --build Paddle/build --target inference_lib_dist -j"$(nproc)"
+
+      - name: 保存 ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-paddle-linux-${{ env.PADDLE_REF }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: ccache 命中统计
+        if: always()
+        run: ccache -s
+
+      - name: 检查产物并打包
+        run: |
+          P=Paddle/build/paddle_inference_install_dir
+          [ -e "$P/paddle/lib/libpaddle_inference.so" ] \
+            || { echo "::error::没有生成 libpaddle_inference.so"; exit 1; }
+          for f in third_party/install/mklml/lib third_party/install/onednn/lib/libdnnl.so.3 \
+                   third_party/install/protobuf/lib third_party/install/glog/lib \
+                   third_party/install/gflags/lib third_party/install/yaml-cpp/lib \
+                   third_party/install/xxhash/lib; do
+            [ -e "$P/$f" ] || echo "::warning::推理库里缺少 $f，ppocr 链接时可能失败"
+          done
+          tar -C Paddle/build -czf paddle_inference_linux.tar.gz paddle_inference_install_dir
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paddle-inference-linux
+          path: paddle_inference_linux.tar.gz
+          retention-days: 7
+
+  ppocr-linux:
+    needs: paddle-linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: PaddlePaddle/PaddleOCR
+          ref: ${{ env.PADDLEOCR_REF }}
+          path: PaddleOCR
+
+      - uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: ${{ env.CMAKE_VER }}
+
+      - name: 安装 zlib 开发包（demo 会链接 -lz）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zlib1g-dev
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: paddle-inference-linux
+
+      - name: 解压 Paddle Inference
+        run: tar -xzf paddle_inference_linux.tar.gz
+
+      # demo 的 CMake 配置时会从 bcebos 下载这三个包（不带重试），这里提前下好
+      - name: 预下载 demo 的第三方包
+        working-directory: PaddleOCR/deploy/cpp_infer
+        run: |
+          for pkg in abseil-cpp clipper_ver6.4.2 nlohmann; do
+            curl -fL --retry 5 --retry-all-errors -o "$pkg.tgz" "$BOS/cpp/libs/$pkg.tgz"
+            mkdir -p "third_party/$pkg"
+            tar -xf "$pkg.tgz" -C "third_party/$pkg"
+          done
+
+      - name: 缓存 OpenCV
+        id: ocv
+        uses: actions/cache@v4
+        with:
+          path: opencv4
+          key: opencv-4.7.0-linux-${{ hashFiles('PaddleOCR/deploy/cpp_infer/tools/build_opencv.sh') }}
+
+      - name: 编译 OpenCV（官方脚本，只改路径变量）
+        if: steps.ocv.outputs.cache-hit != 'true'
+        working-directory: PaddleOCR/deploy/cpp_infer
+        run: |
+          curl -fL --retry 5 --retry-all-errors -o opencv-4.7.0.tgz "$BOS/cpp/libs/opencv-4.7.0.tgz"
+          tar -xf opencv-4.7.0.tgz -C "$GITHUB_WORKSPACE"
+          [ -d "$GITHUB_WORKSPACE/opencv-4.7.0" ] \
+            || { echo "::error::解压后没有 opencv-4.7.0 目录"; exit 1; }
+          sed -i "s|^root_path=.*|root_path=$GITHUB_WORKSPACE/opencv-4.7.0|; s|^install_path=.*|install_path=$GITHUB_WORKSPACE/opencv4|" tools/build_opencv.sh
+          grep -q "^install_path=$GITHUB_WORKSPACE/opencv4" tools/build_opencv.sh \
+            || { echo "::error::没改到 build_opencv.sh 里的路径变量，请对照脚本调整"; exit 1; }
+          sh tools/build_opencv.sh
+
+      # tools/build.sh 里 make -j 不限并行数，这里改成 nproc，避免 runner 内存被撑爆
+      - name: 编译 ppocr（官方脚本，只改路径变量）
+        working-directory: PaddleOCR/deploy/cpp_infer
+        env:
+          CXXFLAGS: -include cstdint   # 预防 gcc 13 下老代码缺 <cstdint>
+        run: |
+          sed -i "s|^OPENCV_DIR=.*|OPENCV_DIR=$GITHUB_WORKSPACE/opencv4|; s|^LIB_DIR=.*|LIB_DIR=$GITHUB_WORKSPACE/paddle_inference_install_dir|; s|^make -j\$|make -j\"\$(nproc)\"|" tools/build.sh
+          grep -q "^LIB_DIR=$GITHUB_WORKSPACE" tools/build.sh \
+            || { echo "::error::没改到 build.sh 里的路径变量，请对照脚本调整"; exit 1; }
+          sh tools/build.sh
+
+      - name: 打包
+        run: |
+          mkdir -p dist/lib
+          cp PaddleOCR/deploy/cpp_infer/build/ppocr dist/
+          find paddle_inference_install_dir -name '*.so*' -exec cp -P {} dist/lib/ \;
+          # 下面这行 printf 里的 $d 要原样写进 run.sh，不能在这里展开
+          # shellcheck disable=SC2016
+          printf '#!/bin/sh\nd=$(cd "$(dirname "$0")" && pwd)\nLD_LIBRARY_PATH="$d/lib:$LD_LIBRARY_PATH" exec "$d/ppocr" "$@"\n' > dist/run.sh
+          chmod +x dist/run.sh
+          tar -czf ppocr-linux-cpu.tar.gz dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppocr-linux-cpu
+          path: ppocr-linux-cpu.tar.gz
+
+      - name: 冒烟测试（PP-OCRv6 medium）
+        run: |
+          mkdir models && cd models
+          for m in det rec; do
+            curl -fL --retry 5 --retry-all-errors -O "$BOS/official_inference_model/paddle3.0.0/PP-OCRv6_medium_${m}_infer.tar"
+            tar -xf "PP-OCRv6_medium_${m}_infer.tar"
+          done
+          cd ..
+          curl -fL --retry 5 --retry-all-errors -O "$BOS/imgs/demo_image/general_ocr_002.png"
+          dist/run.sh ocr --input general_ocr_002.png --save_path output \
+            --text_detection_model_name PP-OCRv6_medium_det \
+            --text_detection_model_dir models/PP-OCRv6_medium_det_infer \
+            --text_recognition_model_name PP-OCRv6_medium_rec \
+            --text_recognition_model_dir models/PP-OCRv6_medium_rec_infer \
+            --use_doc_orientation_classify False --use_doc_unwarping False \
+            --use_textline_orientation False --device cpu
+          ls -l output
+          [ -n "$(ls -A output)" ] || { echo "::error::没有生成任何结果文件"; exit 1; }
+
+      - name: 上传识别结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-output-linux
+          path: output
+          if-no-files-found: ignore
+
+  # ──────────────────────────── Windows ────────────────────────────
+  paddle-windows:
+    if: inputs.platform != 'linux'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      SCCACHE_DIR: C:\sccache
+      SCCACHE_CACHE_SIZE: 4G
+    steps:
+      - name: 开启长路径
+        run: git config --system core.longpaths true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: ${{ env.CMAKE_VER }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: 拉取 Paddle 源码（放 C 盘，路径短）
+        run: |
+          pip install ninja
+          git clone --depth 1 --branch "$PADDLE_REF" --recursive --shallow-submodules \
+            https://github.com/PaddlePaddle/Paddle.git C:/pd
+          pip install -r C:/pd/python/requirements.txt
+
+      - name: 恢复 sccache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\sccache
+          key: sccache-paddle-win-${{ env.PADDLE_REF }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sccache-paddle-win-${{ env.PADDLE_REF }}-
+
+      # Windows 上 Paddle 只有在 Ninja + -DWITH_SCCACHE=ON 时才会用 sccache
+      - name: 配置
+        run: |
+          cmake -S C:/pd -B C:/pd/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DPY_VERSION=3.11 -DPYTHON_EXECUTABLE="$pythonLocation/python.exe" \
+            -DWITH_GPU=OFF -DWITH_MKL=ON -DWITH_DISTRIBUTE=OFF -DWITH_TESTING=OFF \
+            -DON_INFER=ON -DWITH_UNITY_BUILD=ON -DWITH_SCCACHE=ON
+
+      - name: 编译 inference_lib_dist（超过 315 分钟主动停止）
+        timeout-minutes: 315
+        run: cmake --build C:/pd/build --target inference_lib_dist --parallel 4
+
+      - name: 保存 sccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: C:\sccache
+          key: sccache-paddle-win-${{ env.PADDLE_REF }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: sccache 命中统计
+        if: always()
+        run: sccache --show-stats
+
+      # ppocr 的 POST_BUILD 会拷贝 mklml.dll / libiomp5md.dll / mkldnn.dll，缺了会直接编译失败
+      - name: 检查产物并打包
+        run: |
+          P=/c/pd/build/paddle_inference_install_dir
+          for f in paddle/lib/paddle_inference.dll paddle/lib/paddle_inference.lib \
+                   third_party/install/mklml/lib/mklml.dll \
+                   third_party/install/mklml/lib/libiomp5md.dll \
+                   third_party/install/onednn/lib/mkldnn.dll; do
+            [ -e "$P/$f" ] || { echo "::error::推理库里缺少 $f"; exit 1; }
+          done
+          tar -C /c/pd/build -czf paddle_inference_win.tar.gz paddle_inference_install_dir
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paddle-inference-win
+          path: paddle_inference_win.tar.gz
+          retention-days: 7
+
+  ppocr-windows:
+    needs: paddle-windows
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: PaddlePaddle/PaddleOCR
+          ref: ${{ env.PADDLEOCR_REF }}
+          path: PaddleOCR
+
+      - uses: jwlawson/actions-setup-cmake@v2
+        with:
+          cmake-version: ${{ env.CMAKE_VER }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: paddle-inference-win
+
+      - name: 解压 Paddle Inference
+        run: tar -xzf paddle_inference_win.tar.gz -C /c/
+
+      - name: 预下载 demo 的第三方包
+        working-directory: PaddleOCR/deploy/cpp_infer
+        run: |
+          for pkg in abseil-cpp clipper_ver6.4.2 nlohmann; do
+            curl -fL --retry 5 --retry-all-errors -o "$pkg.tgz" "$BOS/cpp/libs/$pkg.tgz"
+            mkdir -p "third_party/$pkg"
+            tar -xf "$pkg.tgz" -C "third_party/$pkg"
+          done
+
+      - name: 缓存 OpenCV
+        id: ocv
+        uses: actions/cache@v4
+        with:
+          path: C:\opencv-install
+          key: opencv-4.7.0-${{ runner.os }}-vs2022
+
+      - name: 编译 OpenCV
+        if: steps.ocv.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 5 --retry-all-errors -o /c/opencv-4.7.0.tgz "$BOS/cpp/libs/opencv-4.7.0.tgz"
+          tar -xf /c/opencv-4.7.0.tgz -C /c/
+          cmake -S C:/opencv-4.7.0 -B C:/opencv-4.7.0/build -G "Visual Studio 17 2022" -A x64 \
+            -DBUILD_opencv_world=ON -DCMAKE_INSTALL_PREFIX=C:/opencv-install \
+            -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF \
+            -DBUILD_opencv_apps=OFF -DBUILD_DOCS=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF
+          cmake --build C:/opencv-4.7.0/build --config Release --parallel
+          cmake --install C:/opencv-4.7.0/build --config Release
+
+      # demo 的源码 #include <dirent.h>，MSVC 没有这个头文件，官方文档要求放进 VS 的 include 目录
+      - name: 安装 dirent.h
+        run: |
+          VS="$(cygpath -u "$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath | tr -d '\r')")"
+          curl -fL --retry 5 --retry-all-errors -o "$VS/VC/Auxiliary/VS/include/dirent.h" \
+            https://paddleocr.bj.bcebos.com/deploy/cpp_infer/cpp_files/dirent.h
+
+      # demo 的 CMakeLists 把 OpenCV 目录写死成 x64/vc16/lib，
+      # 而 VS2022 下 OpenCV 4.7.0 生成的目录是 x64/vc17，所以按实际目录改一下
+      - name: 编译 ppocr
+        working-directory: PaddleOCR/deploy/cpp_infer
+        run: |
+          RT="$(find /c/opencv-install/x64 -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -n1)"
+          echo "OpenCV runtime dir: $RT"
+          sed -i "s#x64/vc16/lib#x64/${RT}/lib#" CMakeLists.txt
+          grep -q "x64/${RT}/lib" CMakeLists.txt \
+            || { echo "::error::没改到 CMakeLists.txt 里的 OpenCV 路径"; exit 1; }
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
+            -DOPENCV_DIR=C:/opencv-install -DPADDLE_LIB=C:/paddle_inference_install_dir
+          cmake --build build --config Release --parallel
+
+      - name: 打包（exe + 所有依赖 DLL）
+        run: |
+          mkdir dist
+          cp PaddleOCR/deploy/cpp_infer/build/Release/ppocr.exe dist/
+          find /c/paddle_inference_install_dir PaddleOCR/deploy/cpp_infer/build /c/opencv-install \
+            -name '*.dll' -exec cp {} dist/ \;
+          ls dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ppocr-windows-cpu
+          path: dist
+
+      - name: 冒烟测试（PP-OCRv6 medium）
+        run: |
+          mkdir models && cd models
+          for m in det rec; do
+            curl -fL --retry 5 --retry-all-errors -O "$BOS/official_inference_model/paddle3.0.0/PP-OCRv6_medium_${m}_infer.tar"
+            tar -xf "PP-OCRv6_medium_${m}_infer.tar"
+          done
+          cd ..
+          curl -fL --retry 5 --retry-all-errors -O "$BOS/imgs/demo_image/general_ocr_002.png"
+          chcp.com 65001 > /dev/null
+          dist/ppocr.exe ocr --input general_ocr_002.png --save_path output \
+            --text_detection_model_name PP-OCRv6_medium_det \
+            --text_detection_model_dir models/PP-OCRv6_medium_det_infer \
+            --text_recognition_model_name PP-OCRv6_medium_rec \
+            --text_recognition_model_dir models/PP-OCRv6_medium_rec_infer \
+            --use_doc_orientation_classify False --use_doc_unwarping False \
+            --use_textline_orientation False --device cpu
+          ls -l output
+          [ -n "$(ls -A output)" ] || { echo "::error::没有生成任何结果文件"; exit 1; }
+
+      - name: 上传识别结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-output-windows
+          path: output
+          if-no-files-found: ignore
