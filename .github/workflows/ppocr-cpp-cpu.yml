@@ -9,11 +9,15 @@
 # Paddle 本体很大，4 核标准 runner 上可能一次编不完（单 job 上限 6 小时）。
 # 所以 Paddle 这一步做成了"可续编"：超时后会先保存编译缓存，
 # 然后在运行页面点 "Re-run failed jobs"，就会从缓存接着编。
+#
+# 调试 demo 时不想每次重编 Paddle：成功编过一次后，把那次运行的 ID（运行页面网址末尾的数字）
+# 填进 reuse_paddle_run_id，就会跳过 Paddle 编译，直接下载那次运行的产物（产物保留 30 天）。
 
 name: ppocr-cpp-cpu
 
 permissions:
   contents: read
+  actions: read   # 复用其它运行的产物时需要
 
 on:
   workflow_dispatch:
@@ -29,6 +33,9 @@ on:
       paddleocr_ref:
         description: PaddleOCR 的 tag 或分支
         default: v3.8.0
+      reuse_paddle_run_id:
+        description: 复用某次已成功运行里的 Paddle Inference 产物（填运行 ID），留空则重新编译 Paddle
+        default: ""
 
 env:
   PADDLE_REF: ${{ inputs.paddle_ref }}
@@ -39,7 +46,7 @@ env:
 jobs:
   # ───────────────────────────── Linux ─────────────────────────────
   paddle-linux:
-    if: inputs.platform != 'windows'
+    if: inputs.platform != 'windows' && inputs.reuse_paddle_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -132,10 +139,11 @@ jobs:
         with:
           name: paddle-inference-linux
           path: paddle_inference_linux.tar.gz
-          retention-days: 7
+          retention-days: 30
 
   ppocr-linux:
     needs: paddle-linux
+    if: ${{ !cancelled() && inputs.platform != 'windows' && (needs.paddle-linux.result == 'success' || needs.paddle-linux.result == 'skipped') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -153,9 +161,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends zlib1g-dev
 
-      - uses: actions/download-artifact@v4
+      - name: 下载本次运行编好的 Paddle Inference
+        if: inputs.reuse_paddle_run_id == ''
+        uses: actions/download-artifact@v4
         with:
           name: paddle-inference-linux
+
+      - name: 下载之前某次运行编好的 Paddle Inference
+        if: inputs.reuse_paddle_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: paddle-inference-linux
+          run-id: ${{ inputs.reuse_paddle_run_id }}
+          github-token: ${{ github.token }}
 
       - name: 解压 Paddle Inference
         run: tar -xzf paddle_inference_linux.tar.gz
@@ -170,12 +188,17 @@ jobs:
             tar -xf "$pkg.tgz" -C "third_party/$pkg"
           done
 
-      - name: 缓存 OpenCV
+      # 缓存 key 只算一次：后面 sed 会改动脚本，不能让保存时的 key 和恢复时的不一样
+      - name: 计算 OpenCV 缓存 key
+        id: ocvkey
+        run: echo "key=opencv-4.7.0-linux-$(sha256sum PaddleOCR/deploy/cpp_infer/tools/build_opencv.sh | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 OpenCV 缓存
         id: ocv
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: opencv4
-          key: opencv-4.7.0-linux-${{ hashFiles('PaddleOCR/deploy/cpp_infer/tools/build_opencv.sh') }}
+          key: ${{ steps.ocvkey.outputs.key }}
 
       - name: 编译 OpenCV（官方脚本，只改路径变量）
         if: steps.ocv.outputs.cache-hit != 'true'
@@ -189,6 +212,45 @@ jobs:
           grep -q "^install_path=$GITHUB_WORKSPACE/opencv4" tools/build_opencv.sh \
             || { echo "::error::没改到 build_opencv.sh 里的路径变量，请对照脚本调整"; exit 1; }
           sh tools/build_opencv.sh
+
+      # 编完立刻存。actions/cache 自带的保存只在整个 job 成功时才执行，
+      # 而冒烟测试在最后，一旦失败 OpenCV 缓存就丢了
+      - name: 保存 OpenCV 缓存
+        if: steps.ocv.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: opencv4
+          key: ${{ steps.ocvkey.outputs.key }}
+
+      # PP-OCRv6 检测模型的 inference.yml 里 DetResizeForTest 没有 resize_long（导出时原样复制了训练配置里的空值），
+      # 而 demo 用 unordered_map::at 硬取这个键，取不到就抛 std::out_of_range 然后崩溃。
+      # 默认流水线已通过 OCR.yaml 设置了 limit_side_len=64、limit_type=min，resize_long 其实用不上，
+      # 所以改成"取不到就不设置"；max_candidates 同理，取不到时用 Python 版的默认值 1000。
+      - name: 给 demo 打补丁（兼容 PP-OCRv6 的检测模型配置）
+        working-directory: PaddleOCR/deploy/cpp_infer
+        run: |
+          python3 - <<'EOF'
+          import re, sys
+          path = "src/modules/text_detection/predictor.cc"
+          with open(path, encoding="utf-8", newline="") as f:
+              s = f.read()
+          rules = [
+              (r'resize_param\.resize_long\s*=\s*std::stoi\(\s*pre_tfs\.at\("DetResizeForTest\.resize_long"\)\s*\);',
+               '{ auto it = pre_tfs.find("DetResizeForTest.resize_long"); '
+               'if (it != pre_tfs.end()) { resize_param.resize_long = std::stoi(it->second); } }'),
+              (r'db_param\.max_candidates\s*=\s*std::stoi\(\s*post_params\.at\("PostProcess\.max_candidates"\)\s*\);',
+               '{ auto it = post_params.find("PostProcess.max_candidates"); '
+               'db_param.max_candidates = it != post_params.end() ? std::stoi(it->second) : 1000; }'),
+          ]
+          for pat, rep in rules:
+              s, n = re.subn(pat, rep, s)
+              print(n, "replacement(s)")
+          if 'at("DetResizeForTest.resize_long")' in s:
+              print("::error::补丁没有生效，demo 源码可能变了，请对照 text_detection/predictor.cc 手动调整")
+              sys.exit(1)
+          with open(path, "w", encoding="utf-8", newline="") as f:
+              f.write(s)
+          EOF
 
       # tools/build.sh 里 make -j 不限并行数，这里改成 nproc，避免 runner 内存被撑爆
       - name: 编译 ppocr（官方脚本，只改路径变量）
@@ -246,7 +308,7 @@ jobs:
 
   # ──────────────────────────── Windows ────────────────────────────
   paddle-windows:
-    if: inputs.platform != 'linux'
+    if: inputs.platform != 'linux' && inputs.reuse_paddle_run_id == ''
     runs-on: windows-2022
     timeout-minutes: 360
     defaults:
@@ -329,10 +391,11 @@ jobs:
         with:
           name: paddle-inference-win
           path: paddle_inference_win.tar.gz
-          retention-days: 7
+          retention-days: 30
 
   ppocr-windows:
     needs: paddle-windows
+    if: ${{ !cancelled() && inputs.platform != 'linux' && (needs.paddle-windows.result == 'success' || needs.paddle-windows.result == 'skipped') }}
     runs-on: windows-2022
     defaults:
       run:
@@ -348,9 +411,23 @@ jobs:
         with:
           cmake-version: ${{ env.CMAKE_VER }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/setup-python@v5   # 给下面的 demo 补丁脚本用
+        with:
+          python-version: "3.11"
+
+      - name: 下载本次运行编好的 Paddle Inference
+        if: inputs.reuse_paddle_run_id == ''
+        uses: actions/download-artifact@v4
         with:
           name: paddle-inference-win
+
+      - name: 下载之前某次运行编好的 Paddle Inference
+        if: inputs.reuse_paddle_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: paddle-inference-win
+          run-id: ${{ inputs.reuse_paddle_run_id }}
+          github-token: ${{ github.token }}
 
       - name: 解压 Paddle Inference
         run: tar -xzf paddle_inference_win.tar.gz -C /c/
@@ -364,24 +441,36 @@ jobs:
             tar -xf "$pkg.tgz" -C "third_party/$pkg"
           done
 
-      - name: 缓存 OpenCV
+      - name: 恢复 OpenCV 缓存
         id: ocv
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: C:\opencv-install
-          key: opencv-4.7.0-${{ runner.os }}-vs2022
+          key: opencv-4.7.0-${{ runner.os }}-vs2022-vc17
 
+      # OpenCV 4.7.0 只认识 MSVC_VERSION 1930–1939；runner 上的 VS2022 较新（17.10 起是 1940+），
+      # 认不出来就不会生成 x64/vc17 目录，而是把文件平铺在安装目录下。
+      # 所以用它文档里支持的方式显式指定 OpenCV_ARCH / OpenCV_RUNTIME。
+      # 缓存 key 末尾加了 -vc17，避免复用之前可能存下的平铺布局缓存。
       - name: 编译 OpenCV
         if: steps.ocv.outputs.cache-hit != 'true'
         run: |
           curl -fL --retry 5 --retry-all-errors -o /c/opencv-4.7.0.tgz "$BOS/cpp/libs/opencv-4.7.0.tgz"
           tar -xf /c/opencv-4.7.0.tgz -C /c/
           cmake -S C:/opencv-4.7.0 -B C:/opencv-4.7.0/build -G "Visual Studio 17 2022" -A x64 \
+            -DOpenCV_ARCH=x64 -DOpenCV_RUNTIME=vc17 \
             -DBUILD_opencv_world=ON -DCMAKE_INSTALL_PREFIX=C:/opencv-install \
             -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF \
             -DBUILD_opencv_apps=OFF -DBUILD_DOCS=OFF -DBUILD_JAVA=OFF -DBUILD_opencv_python3=OFF
           cmake --build C:/opencv-4.7.0/build --config Release --parallel
           cmake --install C:/opencv-4.7.0/build --config Release
+
+      - name: 保存 OpenCV 缓存
+        if: steps.ocv.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\opencv-install
+          key: opencv-4.7.0-${{ runner.os }}-vs2022-vc17
 
       # demo 的源码 #include <dirent.h>，MSVC 没有这个头文件，官方文档要求放进 VS 的 include 目录
       - name: 安装 dirent.h
@@ -390,16 +479,54 @@ jobs:
           curl -fL --retry 5 --retry-all-errors -o "$VS/VC/Auxiliary/VS/include/dirent.h" \
             https://paddleocr.bj.bcebos.com/deploy/cpp_infer/cpp_files/dirent.h
 
-      # demo 的 CMakeLists 把 OpenCV 目录写死成 x64/vc16/lib，
-      # 而 VS2022 下 OpenCV 4.7.0 生成的目录是 x64/vc17，所以按实际目录改一下
+      # PP-OCRv6 检测模型的 inference.yml 里 DetResizeForTest 没有 resize_long（导出时原样复制了训练配置里的空值），
+      # 而 demo 用 unordered_map::at 硬取这个键，取不到就抛 std::out_of_range 然后崩溃。
+      # 默认流水线已通过 OCR.yaml 设置了 limit_side_len=64、limit_type=min，resize_long 其实用不上，
+      # 所以改成"取不到就不设置"；max_candidates 同理，取不到时用 Python 版的默认值 1000。
+      - name: 给 demo 打补丁（兼容 PP-OCRv6 的检测模型配置）
+        working-directory: PaddleOCR/deploy/cpp_infer
+        run: |
+          python - <<'EOF'
+          import re, sys
+          path = "src/modules/text_detection/predictor.cc"
+          with open(path, encoding="utf-8", newline="") as f:
+              s = f.read()
+          rules = [
+              (r'resize_param\.resize_long\s*=\s*std::stoi\(\s*pre_tfs\.at\("DetResizeForTest\.resize_long"\)\s*\);',
+               '{ auto it = pre_tfs.find("DetResizeForTest.resize_long"); '
+               'if (it != pre_tfs.end()) { resize_param.resize_long = std::stoi(it->second); } }'),
+              (r'db_param\.max_candidates\s*=\s*std::stoi\(\s*post_params\.at\("PostProcess\.max_candidates"\)\s*\);',
+               '{ auto it = post_params.find("PostProcess.max_candidates"); '
+               'db_param.max_candidates = it != post_params.end() ? std::stoi(it->second) : 1000; }'),
+          ]
+          for pat, rep in rules:
+              s, n = re.subn(pat, rep, s)
+              print(n, "replacement(s)")
+          if 'at("DetResizeForTest.resize_long")' in s:
+              print("::error::补丁没有生效，demo 源码可能变了，请对照 text_detection/predictor.cc 手动调整")
+              sys.exit(1)
+          with open(path, "w", encoding="utf-8", newline="") as f:
+              f.write(s)
+          EOF
+
+      # demo 的 CMakeLists 把 OpenCV 配置目录写死成 x64/vc16/lib，而我们装出来的是 x64/vc17/lib，
+      # 所以不硬编码，直接去找 OpenCVModules.cmake 所在的目录，再把 CMakeLists 里的路径改成它。
+      # 同时把安装目录结构打印出来，万一布局不对，看日志就能知道实际装在哪。
       - name: 编译 ppocr
         working-directory: PaddleOCR/deploy/cpp_infer
         run: |
-          RT="$(find /c/opencv-install/x64 -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | head -n1)"
-          echo "OpenCV runtime dir: $RT"
-          sed -i "s#x64/vc16/lib#x64/${RT}/lib#" CMakeLists.txt
-          grep -q "x64/${RT}/lib" CMakeLists.txt \
-            || { echo "::error::没改到 CMakeLists.txt 里的 OpenCV 路径"; exit 1; }
+          echo "--- OpenCV 安装目录 ---"
+          find /c/opencv-install -maxdepth 3 -type d | head -40
+          M="$(find /c/opencv-install -name OpenCVModules.cmake | head -n1)"
+          [ -n "$M" ] || { echo "::error::C:/opencv-install 里没有 OpenCVModules.cmake，OpenCV 没装好，请看上面的目录列表"; exit 1; }
+          REL="$(dirname "$M")"; REL="${REL#/c/opencv-install}"; REL="${REL#/}"
+          echo "OpenCV 配置目录（相对安装根目录）: ${REL:-<根目录>}"
+          if grep -q "x64/vc16/lib" CMakeLists.txt; then
+            sed -i "s#x64/vc16/lib#${REL}#" CMakeLists.txt
+          else
+            echo "CMakeLists.txt 里没有 x64/vc16/lib，跳过路径修改"
+          fi
+          grep -n "OpenCV_DIR" CMakeLists.txt
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64 \
             -DOPENCV_DIR=C:/opencv-install -DPADDLE_LIB=C:/paddle_inference_install_dir
           cmake --build build --config Release --parallel
