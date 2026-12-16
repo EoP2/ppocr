@@ -68,16 +68,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ccache ninja-build patchelf libssl-dev autoconf automake libtool
 
-      # 1) Paddle 的 CMake 在配置阶段会对除 openvino 外的所有子模块执行 git submodule update，
-      #    所以这里先浅克隆好，避免它再做完整克隆；openvino 体积很大、CPU 推理库用不到，直接跳过。
-      # 2) Paddle 的 CMake 要求 Python 里有 pip / numpy / wheel / protobuf，
-      #    其中 wheel 不在 requirements.txt 里，runner 自带的 Python 也没有，必须单独装。
+      # 1) Paddle 的第三方库补丁步骤会在子模块里 git checkout 具体的 tag（例如 protobuf 的 v21.12），
+      #    所以子模块不能浅克隆，否则 tag 不存在。除 openvino 外的子模块 Paddle 的 CMake 都会
+      #    git submodule update，这里先并行克隆好；openvino 体积很大、CPU 推理库用不到，跳过。
+      # 2) Paddle 的 CMake 要求 Python 里有 pip / numpy / wheel / protobuf，代码生成脚本还要用
+      #    PyYAML 和 Jinja2。wheel、PyYAML、Jinja2 都不在 requirements.txt 里，需要单独装。
       - name: 拉取 Paddle 源码并安装 Python 依赖
         run: |
           git clone --depth 1 --branch "$PADDLE_REF" https://github.com/PaddlePaddle/Paddle.git Paddle
           git -C Paddle submodule status | awk '{print $2}' | grep -v '^third_party/openvino$' \
-            | xargs git -C Paddle submodule update --init --recursive --depth 1
-          pip install wheel setuptools
+            | xargs git -C Paddle submodule update --init --recursive --jobs 8
+          pip install wheel setuptools pyyaml jinja2
           pip install -r Paddle/python/requirements.txt
 
       - name: 恢复 ccache
@@ -272,13 +273,13 @@ jobs:
 
       - uses: mozilla-actions/sccache-action@v0.0.9
 
-      # 同 Linux：跳过 openvino 子模块，并单独安装 wheel
+      # 同 Linux：子模块不浅克隆、跳过 openvino，并单独安装 wheel / PyYAML / Jinja2
       - name: 拉取 Paddle 源码（放 C 盘，路径短）并安装 Python 依赖
         run: |
-          pip install ninja wheel setuptools
+          pip install ninja wheel setuptools pyyaml jinja2
           git clone --depth 1 --branch "$PADDLE_REF" https://github.com/PaddlePaddle/Paddle.git C:/pd
           git -C C:/pd submodule status | awk '{print $2}' | grep -v '^third_party/openvino$' \
-            | xargs git -C C:/pd submodule update --init --recursive --depth 1
+            | xargs git -C C:/pd submodule update --init --recursive --jobs 8
           pip install -r C:/pd/python/requirements.txt
 
       - name: 恢复 sccache
