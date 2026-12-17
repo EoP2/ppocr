@@ -267,10 +267,20 @@ jobs:
         run: |
           mkdir -p dist/lib
           cp PaddleOCR/deploy/cpp_infer/build/ppocr dist/
+          cp -r PaddleOCR/deploy/cpp_infer/src/configs dist/configs
           find paddle_inference_install_dir -name '*.so*' -exec cp -P {} dist/lib/ \;
-          # 下面这行 printf 里的 $d 要原样写进 run.sh，不能在这里展开
-          # shellcheck disable=SC2016
-          printf '#!/bin/sh\nd=$(cd "$(dirname "$0")" && pwd)\nLD_LIBRARY_PATH="$d/lib:$LD_LIBRARY_PATH" exec "$d/ppocr" "$@"\n' > dist/run.sh
+          # demo 默认去"编译时的源码路径"找 OCR.yaml，换一台机器就找不到，
+          # 所以包里带上 configs/，run.sh 自动补上 --paddlex_config
+          cat > dist/run.sh <<'EOF'
+          #!/bin/sh
+          # 用法：./run.sh ocr --input 图片 --save_path 输出目录 ...（参数同 ppocr）
+          d=$(cd "$(dirname "$0")" && pwd)
+          case " $* " in
+            *" --paddlex_config"*) ;;
+            *) set -- "$@" "--paddlex_config=$d/configs/OCR.yaml" ;;
+          esac
+          LD_LIBRARY_PATH="$d/lib:$LD_LIBRARY_PATH" exec "$d/ppocr" "$@"
+          EOF
           chmod +x dist/run.sh
           tar -czf ppocr-linux-cpu.tar.gz dist
 
@@ -279,8 +289,14 @@ jobs:
           name: ppocr-linux-cpu
           path: ppocr-linux-cpu.tar.gz
 
-      - name: 冒烟测试（PP-OCRv6 medium）
+      # 模拟"换了一台机器"：把源码里的 configs 和 Paddle 的编译产物挪走，再用解压出来的发布包运行。
+      # demo 默认只在编译机上才找得到 OCR.yaml，缺了动态库也只有换机器才会暴露，
+      # 所以冒烟测试必须在这种条件下跑，否则会假通过。
+      - name: 冒烟测试（PP-OCRv6 medium，用解压出来的发布包）
         run: |
+          mv PaddleOCR/deploy/cpp_infer/src/configs PaddleOCR/deploy/cpp_infer/src/configs.moved
+          mv paddle_inference_install_dir paddle_inference_install_dir.moved
+          mkdir -p "$RUNNER_TEMP/pkg" && tar -xzf ppocr-linux-cpu.tar.gz -C "$RUNNER_TEMP/pkg"
           mkdir models && cd models
           for m in det rec; do
             curl -fL --retry 5 --retry-all-errors -O "$BOS/official_inference_model/paddle3.0.0/PP-OCRv6_medium_${m}_infer.tar"
@@ -288,7 +304,7 @@ jobs:
           done
           cd ..
           curl -fL --retry 5 --retry-all-errors -O "$BOS/imgs/demo_image/general_ocr_002.png"
-          dist/run.sh ocr --input general_ocr_002.png --save_path output \
+          "$RUNNER_TEMP/pkg/dist/run.sh" ocr --input general_ocr_002.png --save_path output \
             --text_detection_model_name PP-OCRv6_medium_det \
             --text_detection_model_dir models/PP-OCRv6_medium_det_infer \
             --text_recognition_model_name PP-OCRv6_medium_rec \
@@ -535,6 +551,7 @@ jobs:
         run: |
           mkdir dist
           cp PaddleOCR/deploy/cpp_infer/build/Release/ppocr.exe dist/
+          cp -r PaddleOCR/deploy/cpp_infer/src/configs dist/configs
           find /c/paddle_inference_install_dir PaddleOCR/deploy/cpp_infer/build /c/opencv-install \
             -name '*.dll' -exec cp {} dist/ \;
           ls dist
@@ -544,8 +561,15 @@ jobs:
           name: ppocr-windows-cpu
           path: dist
 
-      - name: 冒烟测试（PP-OCRv6 medium）
+      # 同 Linux：模拟换机器。Windows 的 exe 不带 run.sh 那样的包装，要显式传 --paddlex_config
+      - name: 冒烟测试（PP-OCRv6 medium，用拷到别处的发布包）
         run: |
+          mv PaddleOCR/deploy/cpp_infer/src/configs PaddleOCR/deploy/cpp_infer/src/configs.moved
+          mv /c/paddle_inference_install_dir /c/paddle_inference_install_dir.moved
+          mv /c/opencv-install /c/opencv-install.moved
+          PKG="$(cygpath -u "$RUNNER_TEMP")/pkg"
+          mkdir -p "$PKG" && cp -r dist/. "$PKG/"
+          CFG="$(cygpath -m "$PKG")/configs/OCR.yaml"
           mkdir models && cd models
           for m in det rec; do
             curl -fL --retry 5 --retry-all-errors -O "$BOS/official_inference_model/paddle3.0.0/PP-OCRv6_medium_${m}_infer.tar"
@@ -554,7 +578,7 @@ jobs:
           cd ..
           curl -fL --retry 5 --retry-all-errors -O "$BOS/imgs/demo_image/general_ocr_002.png"
           chcp.com 65001 > /dev/null
-          dist/ppocr.exe ocr --input general_ocr_002.png --save_path output \
+          "$PKG/ppocr.exe" ocr --input general_ocr_002.png --save_path output --paddlex_config "$CFG" \
             --text_detection_model_name PP-OCRv6_medium_det \
             --text_detection_model_dir models/PP-OCRv6_medium_det_infer \
             --text_recognition_model_name PP-OCRv6_medium_rec \
