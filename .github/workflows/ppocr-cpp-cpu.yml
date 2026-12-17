@@ -88,6 +88,48 @@ jobs:
           pip install wheel setuptools pyyaml jinja2
           pip install -r Paddle/python/requirements.txt
 
+      # Paddle 3.3.x 的已知问题（PaddlePaddle/Paddle#77340）：oneDNN 路径下的
+      # ConvertPirAttribute2RuntimeAttribute 不支持 double 数组属性（比如插值算子的 scale），
+      # PP-OCRv6 的识别模型会因此在建模型时报错。develop 分支已经加了这个分支，这里照搬过来。
+      - name: 给 Paddle 打补丁（oneDNN 支持 double 数组属性）
+        env:
+          PADDLE_SRC: Paddle
+        run: |
+          python - <<'EOF'
+          import os, sys
+          path = os.path.join(os.environ["PADDLE_SRC"],
+                              "paddle/fluid/framework/new_executor/instruction/onednn/onednn_instruction.cc")
+          with open(path, encoding="utf-8", newline="") as f:
+              s = f.read()
+          if "pir::ArrayAttribute<pir::DoubleAttribute>" in s:
+              print("已经支持 double 数组属性，跳过")
+              sys.exit(0)
+          anchor = '} else if (attr_type_name == "paddle::dialect::IntArrayAttribute") {'
+          if s.count(anchor) != 1:
+              print("::error::找不到补丁位置，Paddle 源码可能变了，请对照 onednn_instruction.cc 里的 ConvertPirAttribute2RuntimeAttribute 手动调整")
+              sys.exit(1)
+          branch = '''} else if (attr_type_name == "pir::ArrayAttribute<pir::DoubleAttribute>") {
+              auto array_list = attr.dyn_cast<pir::ArrayAttribute>().AsVector();
+              std::vector<double> vec_res;
+              if (array_list.size() > 0) {
+                if (array_list[0].isa<pir::DoubleAttribute>()) {
+                  for (size_t i = 0; i < array_list.size(); ++i) {
+                    vec_res.push_back(
+                        array_list[i].dyn_cast<pir::DoubleAttribute>().data());
+                  }
+                } else {
+                  PADDLE_THROW(common::errors::Unimplemented(
+                      "ConvertPirAttribute2RuntimeAttribute not support [%s] ",
+                      attr_type_name));
+                }
+              }
+              return vec_res;
+            '''
+          with open(path, "w", encoding="utf-8", newline="") as f:
+              f.write(s.replace(anchor, branch + anchor))
+          print("已打补丁")
+          EOF
+
       - name: 恢复 ccache
         uses: actions/cache/restore@v4
         with:
@@ -359,6 +401,48 @@ jobs:
           git -C C:/pd submodule status | awk '{print $2}' | grep -v '^third_party/openvino$' \
             | xargs git -C C:/pd submodule update --init --recursive --jobs 8
           pip install -r C:/pd/python/requirements.txt
+
+      # Paddle 3.3.x 的已知问题（PaddlePaddle/Paddle#77340）：oneDNN 路径下的
+      # ConvertPirAttribute2RuntimeAttribute 不支持 double 数组属性（比如插值算子的 scale），
+      # PP-OCRv6 的识别模型会因此在建模型时报错。develop 分支已经加了这个分支，这里照搬过来。
+      - name: 给 Paddle 打补丁（oneDNN 支持 double 数组属性）
+        env:
+          PADDLE_SRC: C:/pd
+        run: |
+          python - <<'EOF'
+          import os, sys
+          path = os.path.join(os.environ["PADDLE_SRC"],
+                              "paddle/fluid/framework/new_executor/instruction/onednn/onednn_instruction.cc")
+          with open(path, encoding="utf-8", newline="") as f:
+              s = f.read()
+          if "pir::ArrayAttribute<pir::DoubleAttribute>" in s:
+              print("已经支持 double 数组属性，跳过")
+              sys.exit(0)
+          anchor = '} else if (attr_type_name == "paddle::dialect::IntArrayAttribute") {'
+          if s.count(anchor) != 1:
+              print("::error::找不到补丁位置，Paddle 源码可能变了，请对照 onednn_instruction.cc 里的 ConvertPirAttribute2RuntimeAttribute 手动调整")
+              sys.exit(1)
+          branch = '''} else if (attr_type_name == "pir::ArrayAttribute<pir::DoubleAttribute>") {
+              auto array_list = attr.dyn_cast<pir::ArrayAttribute>().AsVector();
+              std::vector<double> vec_res;
+              if (array_list.size() > 0) {
+                if (array_list[0].isa<pir::DoubleAttribute>()) {
+                  for (size_t i = 0; i < array_list.size(); ++i) {
+                    vec_res.push_back(
+                        array_list[i].dyn_cast<pir::DoubleAttribute>().data());
+                  }
+                } else {
+                  PADDLE_THROW(common::errors::Unimplemented(
+                      "ConvertPirAttribute2RuntimeAttribute not support [%s] ",
+                      attr_type_name));
+                }
+              }
+              return vec_res;
+            '''
+          with open(path, "w", encoding="utf-8", newline="") as f:
+              f.write(s.replace(anchor, branch + anchor))
+          print("已打补丁")
+          EOF
 
       - name: 恢复 sccache
         uses: actions/cache/restore@v4
