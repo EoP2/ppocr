@@ -42,6 +42,9 @@ env:
   PADDLEOCR_REF: ${{ inputs.paddleocr_ref }}
   CMAKE_VER: "3.29.6"
   BOS: https://paddle-model-ecology.bj.bcebos.com/paddlex
+  # Windows runner 上 Python 的标准输出默认是 cp1252，print 中文会抛 UnicodeEncodeError，
+  # 开启 UTF-8 模式后所有 Python 脚本的输出和默认文件编码都是 UTF-8
+  PYTHONUTF8: "1"
 
 jobs:
   # ───────────────────────────── Linux ─────────────────────────────
