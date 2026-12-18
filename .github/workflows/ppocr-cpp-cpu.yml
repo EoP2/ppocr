@@ -142,15 +142,27 @@ jobs:
             ccache-paddle-linux-${{ env.PADDLE_REF }}-
 
       # 参数对照 Paddle 自己 CI 里 gen_fluid_lib 的做法；
-      # Paddle 的 cmake/ccache.cmake 发现 ccache 后会自动启用，不需要额外参数
+      # Paddle 的 cmake/ccache.cmake 发现 ccache 后会自动启用，不需要额外参数。
+      # Paddle 的 CMake 在同一个 execute_process 里把"创建子目录"和"往子目录写文件的 Python 脚本"
+      # 并行启动，机器负载高时脚本可能先于 mkdir 执行，报 FileNotFoundError（Windows runner 上出现过）。
+      # 所以先把这几个目录建好，并且配置失败时最多重试 3 次。
       - name: 配置
         run: |
           ccache -z
-          cmake -S Paddle -B Paddle/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DPY_VERSION=3.11 -DPYTHON_EXECUTABLE="$(which python)" \
-            -DWITH_GPU=OFF -DWITH_MKL=ON -DWITH_ONEDNN=ON \
-            -DWITH_DISTRIBUTE=OFF -DWITH_TESTING=OFF -DON_INFER=ON \
-            -DCMAKE_CXX_FLAGS="-Wno-error -w"
+          B=Paddle/build
+          mkdir -p "$B/paddle/phi/ops/yaml/inconsistent" "$B/paddle/phi/ops/yaml/legacy" \
+                   "$B/paddle/fluid/pir/dialect/operator/ir"
+          for attempt in 1 2 3; do
+            if cmake -S Paddle -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                 -DPY_VERSION=3.11 -DPYTHON_EXECUTABLE="$(which python)" \
+                 -DWITH_GPU=OFF -DWITH_MKL=ON -DWITH_ONEDNN=ON \
+                 -DWITH_DISTRIBUTE=OFF -DWITH_TESTING=OFF -DON_INFER=ON \
+                 -DCMAKE_CXX_FLAGS="-Wno-error -w"; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "::warning::CMake 配置失败，重试（第 $attempt 次）"
+          done
 
       - name: 编译 inference_lib_dist（超过 315 分钟主动停止，留时间存缓存）
         timeout-minutes: 315
@@ -455,13 +467,25 @@ jobs:
           restore-keys: |
             sccache-paddle-win-${{ env.PADDLE_REF }}-
 
-      # Windows 上 Paddle 只有在 Ninja + -DWITH_SCCACHE=ON 时才会用 sccache
+      # Windows 上 Paddle 只有在 Ninja + -DWITH_SCCACHE=ON 时才会用 sccache。
+      # 另外同 Linux：Paddle 的 CMake 会并行启动"mkdir"和"往该目录写文件的 Python 脚本"，
+      # 这在 Windows runner 上真的竞争失败过（找不到 build/paddle/phi/ops/yaml/legacy），
+      # 所以先建好目录，并且配置失败时最多重试 3 次。
       - name: 配置
         run: |
-          cmake -S C:/pd -B C:/pd/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DPY_VERSION=3.11 -DPYTHON_EXECUTABLE="$pythonLocation/python.exe" \
-            -DWITH_GPU=OFF -DWITH_MKL=ON -DWITH_DISTRIBUTE=OFF -DWITH_TESTING=OFF \
-            -DON_INFER=ON -DWITH_UNITY_BUILD=ON -DWITH_SCCACHE=ON
+          B=C:/pd/build
+          mkdir -p "$B/paddle/phi/ops/yaml/inconsistent" "$B/paddle/phi/ops/yaml/legacy" \
+                   "$B/paddle/fluid/pir/dialect/operator/ir"
+          for attempt in 1 2 3; do
+            if cmake -S C:/pd -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+                 -DPY_VERSION=3.11 -DPYTHON_EXECUTABLE="$pythonLocation/python.exe" \
+                 -DWITH_GPU=OFF -DWITH_MKL=ON -DWITH_DISTRIBUTE=OFF -DWITH_TESTING=OFF \
+                 -DON_INFER=ON -DWITH_UNITY_BUILD=ON -DWITH_SCCACHE=ON; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "::warning::CMake 配置失败，重试（第 $attempt 次）"
+          done
 
       - name: 编译 inference_lib_dist（超过 315 分钟主动停止）
         timeout-minutes: 315
